@@ -162,7 +162,7 @@ pub(crate) fn requires_device_address_model_for_source(
 ) -> bool {
     let san_ll = async_copy::lower_simdgroup_async_copy(san_ll);
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(&san_ll);
-    let san_ll = inline::inline_pointer_select_consumers(&san_ll, entry).source;
+    let san_ll = inline::inline_deferred_pointer_consumers(&san_ll, entry).source;
     ir::LlModule::parse_with_stage_meta(&san_ll, kern, entry)
         .is_ok_and(|parsed| emit_tiers::requires_device_address_model(&parsed))
 }

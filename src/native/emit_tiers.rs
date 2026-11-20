@@ -106,7 +106,7 @@ fn emit_vulkan_spirv_inner(
     // A pointer select over distinct buffers is deliberately deferred into value-domain load/store
     // replay. When that value reaches an internal call, inline only the consuming helper before the
     // first emission so no unrepresentable standalone pointer crosses a SPIR-V function boundary.
-    let pointer_consumers = inline::inline_pointer_select_consumers(&san_ll, entry_name);
+    let pointer_consumers = inline::inline_deferred_pointer_consumers(&san_ll, entry_name);
     let san_ll = pointer_consumers.source;
     if retry_debug {
         eprintln!("[retry-debug] native emit: AIR normalizations complete; typed parse start");

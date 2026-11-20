@@ -87,12 +87,15 @@ pub(super) struct PointerConsumerInlining {
     pub(super) requires_relooper: bool,
 }
 
-/// Inline internal helpers that directly consume pointer-select results before emission. A
+/// Inline internal helpers that directly consume a deferred pointer before emission. A
 /// deferred select has no standalone Logical-SPIR-V pointer value when its arms name distinct
 /// buffers; moving its consumer into the caller lets loads/stores replay the select in value space.
+/// A GEP into a Metal constant buffer can likewise be represented as a descriptor root plus
+/// a byte offset, not as a first-class SPIR-V pointer. Keep its uses in the caller so two calls
+/// with different offsets cannot collapse to one callee-wide cursor or a Private zero value.
 /// The returned construction fact selects the bounded whole-CFG path whenever inlining changed the
 /// source, before either emitter attempts to construct a module.
-pub(super) fn inline_pointer_select_consumers(
+pub(super) fn inline_deferred_pointer_consumers(
     san_ll: &str,
     entry_name: Option<&str>,
 ) -> PointerConsumerInlining {
@@ -113,6 +116,12 @@ pub(super) fn inline_pointer_select_consumers(
         })
         .collect::<HashSet<_>>();
     let mut selected_consumers = Vec::new();
+    if eligible_callees.is_empty() {
+        return PointerConsumerInlining {
+            source: san_ll.to_string(),
+            requires_relooper: false,
+        };
+    }
     for item in &items {
         let Item::Func(function) = item else {
             continue;
@@ -125,10 +134,15 @@ pub(super) fn inline_pointer_select_consumers(
                 continue;
             }
         }
-        let pointer_selects = function
+        let deferred_pointers = function
             .body
             .iter()
             .filter_map(|line| {
+                if crate::native::tir::resolve_gep(line)
+                    .is_some_and(|gep| matches!(gep.base.ty, crate::native::ir::LlType::Ptr(2)))
+                {
+                    return crate::native::tir::result_name(line);
+                }
                 let (true_value, false_value) =
                     crate::native::tir::resolve_select_arms(line, "select")?;
                 (matches!(true_value.ty, crate::native::ir::LlType::Ptr(_))
@@ -144,7 +158,7 @@ pub(super) fn inline_pointer_select_consumers(
             .filter(|call| eligible_callees.contains(&call.callee))
         {
             for argument in call.args {
-                if pointer_selects.contains(&argument)
+                if deferred_pointers.contains(&argument)
                     && !selected_consumers.contains(&(argument.clone(), call.callee.clone()))
                 {
                     selected_consumers.push((argument, call.callee.clone()));
@@ -493,11 +507,10 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
 fn arg_value_token(chunk: &str) -> Option<String> {
     let toks = super::lex::split_top_level_whitespace(chunk);
     let last = *toks.last()?;
-    // A `splat (<ty> %v)` or similar wrapped constant: only substitutable if it is self-contained
-    // (balanced) and contains no `%`-local we'd need to leave un-substituted improperly. We allow it
-    // verbatim since it references caller-scope values that are already correct in F.
-    if last.starts_with('%') {
-        return Some(last.to_string());
+    // The constructor is part of the value, not an argument attribute. Dropping
+    // `splat` substitutes a parenthesized scalar where the callee used a vector.
+    if let [.., "splat", element] = toks.as_slice() {
+        return Some(format!("splat {element}"));
     }
     // Literal / keyword operands: the trailing token is the value.
     Some(last.to_string())
@@ -1568,6 +1581,13 @@ mod tests {
 
     // 7. Token-rename edge case: renaming %1 must not touch %10 or %11.
     #[test]
+    fn vector_splat_call_argument_keeps_its_constructor() {
+        let call =
+            parse_call("%r = call float @take(<4 x float> noundef splat (float 1.0))").unwrap();
+        assert_eq!(call.args, ["splat (float 1.0)"]);
+    }
+
+    #[test]
     fn rename_is_token_accurate() {
         let mut vm = HashMap::new();
         vm.insert("%1".to_string(), "%.inl0.1".to_string());
@@ -2020,7 +2040,7 @@ entry:
   ret i32 %other
 }
 "#;
-        let plan = inline_pointer_select_consumers(src, Some("main"));
+        let plan = inline_deferred_pointer_consumers(src, Some("main"));
         let out = &plan.source;
         assert!(plan.requires_relooper);
         assert!(!out.contains("call i32 @consume"), "{out}");

@@ -3607,6 +3607,50 @@ entry:
 }
 
 #[test]
+fn constant_buffer_helper_reads_the_callers_subrange() {
+    // Check the final descriptor reads for both straight-line and branching
+    // callees. Each call has its own cursor even though both name the same helper.
+    for tail in [
+        "ret i32 %v",
+        " %ok = icmp ne i32 %v, 0\n br i1 %ok, label %a, label %b\na:\n ret i32 %v\nb:\n ret i32 42",
+    ] {
+        let source = format!(r#"
+target triple = "air64-apple-macosx14.0.0"
+define i32 @read_tail(ptr addrspace(2) %words) {{
+entry:
+  %tail = getelementptr i32, ptr addrspace(2) %words, i64 7
+  %value = call i32 @read(ptr addrspace(2) %tail)
+  %other = getelementptr i32, ptr addrspace(2) %words, i64 19
+  %value2 = call i32 @read(ptr addrspace(2) %other)
+  %sum = add i32 %value, %value2
+  ret i32 %sum
+}}
+define internal i32 @read(ptr addrspace(2) %base) {{
+entry:
+  %next = getelementptr i32, ptr addrspace(2) %base, i64 2
+  %v = load i32, ptr addrspace(2) %next, align 4
+  {tail}
+}}
+!air.fragment = !{{!0}}
+!0 = !{{ptr @read_tail, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint"}}
+!3 = !{{!4}}
+!4 = !{{i32 0, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint"}}
+"#);
+        let tmp = std::env::temp_dir().join(format!("constant_helper_range_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (_, reflection) = crate::translate_sanitized_native_reflected(
+            &source, Stage::Fragment, &tmp, Default::default(),
+        ).unwrap();
+        let resource = reflection.binding_at(crate::reflect::ResourceKind::Buffer, 1).unwrap();
+        use crate::reflect::BufferByteRange;
+        assert_eq!(resource.footprint.as_ref().unwrap().static_ranges, [BufferByteRange { offset: 36, size: 4 }, BufferByteRange { offset: 84, size: 4 }]);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
+#[test]
 fn native_indirect_helper_gep_drops_signed_zero_record_index() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
