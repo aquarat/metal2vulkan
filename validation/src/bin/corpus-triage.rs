@@ -74,13 +74,24 @@ unsafe impl GlobalAlloc for TranslationBudgetAllocator {
 }
 
 fn reserve_allocation(bytes: usize) -> bool {
-    let reserved = LIVE_ALLOCATED_BYTES
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
-            live.checked_add(bytes)
-                .filter(|next| *next <= ALLOCATION_LIMIT_BYTES.load(Ordering::Relaxed))
-        })
-        .ok();
-    reserved.is_some()
+    let mut live = LIVE_ALLOCATED_BYTES.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = live.checked_add(bytes) else {
+            return false;
+        };
+        if next > ALLOCATION_LIMIT_BYTES.load(Ordering::Relaxed) {
+            return false;
+        }
+        match LIVE_ALLOCATED_BYTES.compare_exchange_weak(
+            live,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => live = observed,
+        }
+    }
 }
 
 fn enable_translation_memory_budget() {
