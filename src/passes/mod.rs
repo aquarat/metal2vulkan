@@ -36,8 +36,18 @@ pub enum Stage {
     Kernel,
 }
 
+/// Ordered fragment execution scope. Sample scope provides pixel ordering only at one sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FragmentInterlock {
+    #[default]
+    Pixel,
+    Sample,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransformOptions {
+    /// Target scope for shaders requiring raster order; ignored by unordered shaders.
+    pub fragment_interlock: FragmentInterlock,
     /// Complete descriptor-set and binding layout for this independently translated stage.
     pub descriptor_layout: crate::reflect::DescriptorLayout,
     pub kernel_local_size: [u32; 3],
@@ -75,6 +85,7 @@ impl Default for TransformOptions {
     fn default() -> Self {
         Self {
             descriptor_layout: crate::reflect::DescriptorLayout::default(),
+            fragment_interlock: FragmentInterlock::Pixel,
             kernel_local_size: [64, 1, 1],
             kernel_dispatch: None,
             simd_cluster32: false,
@@ -391,8 +402,7 @@ struct Ctx {
     /// Custom fragment-imageblock master member -> storage-image variable/type. Unlike implicit
     /// attachment imageblocks these slots are selected by master-field ordinal.
     fragment_imageblock_vars: HashMap<u32, (Word, Word)>,
-    /// The custom fragment imageblock contract requires ordered per-pixel access.
-    uses_fragment_imageblock: bool,
+    fragment_interlock: FragmentInterlock,
     fragment_imageblock_coord_var: Option<Word>,
     /// Fragment output rewrite created a `BuiltIn FragDepth` Output variable.
     writes_frag_depth: bool,
@@ -467,7 +477,7 @@ impl Ctx {
             placeholder_descriptor_vars: HashMap::new(),
             implicit_imageblock_vars: HashMap::new(),
             fragment_imageblock_vars: HashMap::new(),
-            uses_fragment_imageblock: false,
+            fragment_interlock: options.fragment_interlock,
             fragment_imageblock_coord_var: None,
             writes_frag_depth: false,
         }

@@ -2130,3 +2130,74 @@ entry:
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
 }
+
+#[test]
+fn fragment_texture_raster_order_brackets_body_in_selected_scope() {
+    let source = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @f(ptr addrspace(1) %dst) {
+entry:
+  %old = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> zeroinitializer, i32 0, i32 3)
+  %rgba = extractvalue { <4 x float>, i8 } %old, 0
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> zeroinitializer, <4 x float> %rgba, i32 0, i32 2)
+  ret void
+}
+declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.raster_order_group", i32 2, !"air.arg_type_name", !"texture2d<float, read_write>"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("m2v-ordered-texture-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    use passes::FragmentInterlock::{Pixel, Sample};
+    for (scope, mode) in [
+        (Pixel, "PixelInterlockOrderedEXT"),
+        (Sample, "SampleInterlockOrderedEXT"),
+    ] {
+        let options = passes::TransformOptions {
+            fragment_interlock: scope,
+            ..Default::default()
+        };
+        let (spv, reflection) =
+            crate::translate_sanitized_native_reflected(source, Stage::Fragment, &tmp, options)
+                .unwrap();
+        assert_eq!(reflection.texture_raster_order_groups, [(3, 2)]);
+        let asm = disassemble(&spv).unwrap();
+        assert!(
+            asm.contains(mode)
+                && asm.contains("OpImageRead")
+                && asm.contains("OpImageWrite")
+                && asm.contains("Coherent"),
+            "{asm}"
+        );
+        assert_eq!(asm.matches("OpBeginInvocationInterlockEXT").count(), 1);
+        assert_eq!(asm.matches("OpEndInvocationInterlockEXT").count(), 1);
+        let critical = asm
+            .split_once("OpBeginInvocationInterlockEXT")
+            .unwrap()
+            .1
+            .split_once("OpEndInvocationInterlockEXT")
+            .unwrap()
+            .0;
+        assert!(critical.contains("OpFunctionCall"), "{asm}");
+        tools::spirv_val_bytes(&spv, &tmp).unwrap();
+    }
+    let plain = source.replace(", !\"air.raster_order_group\", i32 2", "");
+    let spv = crate::translate_sanitized_native(&plain, Stage::Fragment, &tmp).unwrap();
+    assert!(!disassemble(&spv).unwrap().contains("Interlock"));
+    let discard = source
+        .replace(
+            "  ret void",
+            "  call void @air.discard_fragment()\n  ret void",
+        )
+        .replace(
+            "!air.fragment =",
+            "declare void @air.discard_fragment()\n!air.fragment =",
+        );
+    let error = crate::translate_sanitized_native(&discard, Stage::Fragment, &tmp).unwrap_err();
+    assert!(error.contains("InvocationCanTerminate"), "{error}");
+    std::fs::remove_dir_all(tmp).unwrap();
+}

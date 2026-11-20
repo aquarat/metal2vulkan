@@ -654,6 +654,11 @@ pub(super) fn build_stage_input(
             Stage::Vertex => vert.and_then(|m| m.texture_type_name(idx)),
             Stage::Kernel => kern.and_then(|m| m.texture_type_name(idx)),
         };
+        let ordered_texture = frag.is_some_and(|meta| {
+            meta.texture_raster_order_groups
+                .iter()
+                .any(|(i, _)| Some(*i) == metal_texture_index)
+        });
         let texture_handle_shape = texture_type_name.map(crate::meta::texture_shape_from_name);
         let is_array_texture = texture_handle_shape.is_some_and(|shape| shape.array_ref);
 
@@ -760,6 +765,9 @@ pub(super) fn build_stage_input(
                 },
             )?;
             decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+            if ordered_texture {
+                decorate_with(&mut ctx.module, var, Decoration::Coherent);
+            }
             ctx.interface_buffer_var(var);
             bindings.push((
                 *pid,
@@ -793,6 +801,9 @@ pub(super) fn build_stage_input(
             ));
             let binding = required_resource_binding(*pid, storage_resource_binding)?;
             decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+            if ordered_texture {
+                decorate_with(&mut ctx.module, var, Decoration::Coherent);
+            }
             ctx.interface_buffer_var(var);
             bindings.push((
                 *pid,
@@ -827,6 +838,9 @@ pub(super) fn build_stage_input(
             ));
             let binding = required_resource_binding(*pid, resource_binding)?;
             decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+            if ordered_texture {
+                decorate_with(&mut ctx.module, var, Decoration::Coherent);
+            }
             ctx.interface_buffer_var(var); // SPIR-V 1.4+ lists every resource on the entry interface.
             bindings.push((
                 *pid,
@@ -2122,21 +2136,7 @@ pub(super) fn build_stage_input(
         .and_then(|meta| meta.fragment_imageblock.as_ref())
         .is_some()
     {
-        ctx.uses_fragment_imageblock = true;
         ctx.fragment_imageblock_coord_var = fragcoord_var;
-        let block = ctx.module.functions[entry_idx]
-            .blocks
-            .first_mut()
-            .ok_or_else(|| "fragment imageblock entry has no block".to_string())?;
-        let insert_at = block
-            .instructions
-            .iter()
-            .position(|instruction| instruction.class.opcode != Op::Variable)
-            .unwrap_or(block.instructions.len());
-        block.instructions.insert(
-            insert_at,
-            Instruction::new(Op::BeginInvocationInterlockEXT, None, None, vec![]),
-        );
     }
     lower_patch_control_point_calls(ctx, entry_idx, vert, &all_defs)?;
     lower_buffer_address_facts(ctx, entry_idx, kern)?;

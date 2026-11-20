@@ -184,6 +184,7 @@ impl Ctx {
         let image_ty =
             self.ty_storage_image(Dim::Dim2D, false, format.image_format, format.component);
         let var = self.descriptor_variable(image_ty, binding);
+        decorate_with(&mut self.module, var, Decoration::Coherent);
         self.fragment_imageblock_vars
             .insert(master_member, (var, image_ty));
         Ok((var, image_ty))

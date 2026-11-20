@@ -150,6 +150,8 @@ impl VaryingInterpolation {
 /// A fragment shader's decoded parameter roles + render-target count/indices.
 #[derive(Clone, Debug, Default)]
 pub struct FragMeta {
+    /// (Metal texture index, raster order group) on active entry arguments.
+    pub texture_raster_order_groups: Vec<(u32, u32)>,
     /// `(param_idx, role)` — one per fragment input, in declaration order.
     pub roles: Vec<(u32, FragRole)>,
     /// `(parameter index, AIR role)` for every enabled entry parameter whose role has no
@@ -2186,6 +2188,7 @@ fn parse_air_fragment_meta_with_nodes(
     let mut texture_type_names = HashMap::new();
     let mut declared_descriptor_counts = HashMap::new();
     let mut color_input_type_names = HashMap::new();
+    let mut texture_raster_order_groups = Vec::new();
     let mut varying_loc = 0u32;
     let mut buffer_address_spaces = HashMap::new();
     let mut buffer_type_sizes = HashMap::new();
@@ -2260,7 +2263,27 @@ fn parse_air_fragment_meta_with_nodes(
                 if let Some(name) = arg_type_name(node) {
                     texture_type_names.insert(idx, name);
                 }
-                FragRole::Texture(location_index_with_static(node, idx, &static_int_globals))
+                let index = location_index_with_static(node, idx, &static_int_globals);
+                if strs.iter().any(|s| s == "raster_order_group") {
+                    let group = node
+                        .split_once("!\"air.raster_order_group\"")
+                        .and_then(|(_, tail)| tail.trim_start().strip_prefix(','))
+                        .and_then(|tail| {
+                            tail.split(',')
+                                .next()?
+                                .trim()
+                                .strip_prefix("i32 ")?
+                                .trim()
+                                .parse()
+                                .ok()
+                        });
+                    match group {
+                        Some(group) => texture_raster_order_groups.push((index, group)),
+                        None => unmodelled_input_params
+                            .push((idx, "malformed raster_order_group".into())),
+                    }
+                }
+                FragRole::Texture(index)
             }
             "sampler" => {
                 FragRole::Sampler(location_index_with_static(node, idx, &static_int_globals))
@@ -2327,6 +2350,7 @@ fn parse_air_fragment_meta_with_nodes(
         })
         .collect::<Vec<_>>();
     Some(FragMeta {
+        texture_raster_order_groups,
         roles,
         unmodelled_stage_attributes,
         early_fragment_tests,

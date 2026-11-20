@@ -74,6 +74,16 @@ pub(in crate::passes) fn finalize(
         .as_ref()
         .and_then(|d| d.result_id)
         .ok_or("finalize: entry function def has no result id")?;
+    let ordered = matches!(stage, Stage::Fragment)
+        && frag.is_some_and(|m| {
+            !m.texture_raster_order_groups.is_empty() || m.fragment_imageblock.is_some()
+        });
+    let entry_id = if ordered {
+        ordered_entry(&mut ctx.module, entry_id, void, fn_void)
+            .map_err(|reason| format!("fragment_interlock: {reason:?}"))?
+    } else {
+        entry_id
+    };
     let tessellation = matches!(stage, Stage::Vertex)
         .then(|| vert.and_then(|meta| meta.tessellation.as_ref()))
         .flatten();
@@ -178,8 +188,17 @@ pub(in crate::passes) fn finalize(
                 ],
             ));
         }
-        if ctx.uses_fragment_imageblock {
-            let capability = spirv::Capability::FragmentShaderPixelInterlockEXT;
+        if ordered {
+            let (capability, mode) = match ctx.fragment_interlock {
+                FragmentInterlock::Pixel => (
+                    spirv::Capability::FragmentShaderPixelInterlockEXT,
+                    spirv::ExecutionMode::PixelInterlockOrderedEXT,
+                ),
+                FragmentInterlock::Sample => (
+                    spirv::Capability::FragmentShaderSampleInterlockEXT,
+                    spirv::ExecutionMode::SampleInterlockOrderedEXT,
+                ),
+            };
             if !ctx.module.capabilities.iter().any(|instruction| {
                 instruction.operands.as_slice() == [Operand::Capability(capability)]
             }) {
@@ -209,10 +228,7 @@ pub(in crate::passes) fn finalize(
                 Op::ExecutionMode,
                 None,
                 None,
-                vec![
-                    Operand::IdRef(entry_id),
-                    Operand::ExecutionMode(spirv::ExecutionMode::PixelInterlockOrderedEXT),
-                ],
+                vec![Operand::IdRef(entry_id), Operand::ExecutionMode(mode)],
             ));
         }
     }
@@ -276,6 +292,67 @@ pub(in crate::passes) fn finalize(
     order_module_scope_dependencies(&mut ctx.module)?;
 
     Ok(())
+}
+
+#[derive(Debug)]
+enum InterlockDecline {
+    InvocationCanTerminate,
+}
+
+/// A single-block entry brackets a call to the entire lowered body. Ordinary returns
+/// (including early returns in selections and loops) all reach the same unlock. A kill
+/// in the body or a helper would bypass it; refuse before constructing the entry.
+fn ordered_entry(
+    module: &mut Module,
+    body: Word,
+    void: Word,
+    fn_void: Word,
+) -> Result<Word, InterlockDecline> {
+    if module
+        .functions
+        .iter()
+        .flat_map(Function::all_inst_iter)
+        .any(|i| {
+            matches!(
+                i.class.opcode,
+                Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation | Op::Unreachable
+            )
+        })
+    {
+        return Err(InterlockDecline::InvocationCanTerminate);
+    }
+    let entry = module.fresh_id();
+    let label = module.fresh_id();
+    let call = module.fresh_id();
+    let simple = |op| Instruction::new(op, None, None, vec![]);
+    module.functions.push(Function {
+        def: Some(Instruction::new(
+            Op::Function,
+            Some(void),
+            Some(entry),
+            vec![
+                Operand::FunctionControl(FunctionControl::NONE),
+                Operand::IdRef(fn_void),
+            ],
+        )),
+        parameters: vec![],
+        blocks: vec![Block {
+            label: Some(Instruction::new(Op::Label, None, Some(label), vec![])),
+            instructions: vec![
+                simple(Op::BeginInvocationInterlockEXT),
+                Instruction::new(
+                    Op::FunctionCall,
+                    Some(void),
+                    Some(call),
+                    vec![Operand::IdRef(body)],
+                ),
+                simple(Op::EndInvocationInterlockEXT),
+                simple(Op::Return),
+            ],
+        }],
+        end: Some(simple(Op::FunctionEnd)),
+    });
+    Ok(entry)
 }
 
 /// Put every module-scope definition before its users while preserving source order wherever no

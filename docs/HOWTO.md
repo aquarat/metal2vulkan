@@ -285,3 +285,10 @@ cargo test -p metal2vulkan
 `spirv-val` checks structural validity, not Metal equivalence. For a semantic claim, follow the
 [validation playbook](VALIDATION.md): use an owned synthetic regression, exact byte A/B where
 appropriate, and an authored Metal/Vulkan case when output behavior changes.
+
+For fragment textures with `[[raster_order_group(n)]]` and custom fragment
+imageblocks, `TransformOptions::fragment_interlock` selects the ordered Vulkan
+scope. Enable the matching `VK_EXT_fragment_shader_interlock` feature before
+using the module. The default is pixel scope; sample scope is equivalent for a
+single-sample raster target only. Reflection reports the `(texture index, group)`
+arguments in `texture_raster_order_groups`. Groups share one critical section.

@@ -1357,6 +1357,7 @@ fn reflection_serde_covers_every_reflection_field() {
     let storage_tex = texture_shape_from_name("texture2d<float, write>");
     assert!(storage_tex.writable && storage_tex.storage_format.is_some());
     let r = ShaderReflection {
+        texture_raster_order_groups: vec![],
         reflection_version: REFLECTION_VERSION,
         descriptor_layout: DescriptorLayout::default(),
         stage: ShaderStage::Kernel,

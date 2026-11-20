@@ -87,7 +87,8 @@ mod footprint;
 /// v41 stops reporting a constexpr sampler the finished module does not bind. A state no sample
 /// reads leaves a variable nothing references, which the module drops; reflection still asked a
 /// consumer to create a `VkSampler` there. 112 such bindings in 60 of the 2880-source sample.
-pub const REFLECTION_VERSION: u32 = 41;
+/// v42 carries fragment texture raster order groups from the active entry arguments.
+pub const REFLECTION_VERSION: u32 = 42;
 
 /// Size in bytes of the twelve tightly packed `u32` values used by exact-thread dispatches: thread
 /// grid, thread base, threadgroup base, and total threadgroup grid (three dimensions each).
@@ -1712,6 +1713,9 @@ fn descriptor_binding_of(module: &Module, variable: spirv::Word) -> Option<u32> 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShaderReflection {
+    /// (Metal texture index, raster order group) on active fragment arguments.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub texture_raster_order_groups: Vec<(u32, u32)>,
     /// Schema version, always [`REFLECTION_VERSION`] at build time.
     pub reflection_version: u32,
     /// Effective descriptor-set and binding-range ABI used by the returned SPIR-V module.
@@ -2606,6 +2610,7 @@ impl ShaderReflection {
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
             descriptor_layout: DescriptorLayout::default(),
+            texture_raster_order_groups: meta.texture_raster_order_groups.clone(),
             stage: ShaderStage::Fragment,
             entry_point: entry_point.map(str::to_string),
             bindings,
@@ -2767,6 +2772,7 @@ impl ShaderReflection {
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
             descriptor_layout: DescriptorLayout::default(),
+            texture_raster_order_groups: vec![],
             stage: if is_tessellation {
                 ShaderStage::TessellationEvaluation
             } else {
@@ -2983,6 +2989,7 @@ impl ShaderReflection {
         ShaderReflection {
             reflection_version: REFLECTION_VERSION,
             descriptor_layout: DescriptorLayout::default(),
+            texture_raster_order_groups: vec![],
             stage: ShaderStage::Kernel,
             entry_point: entry_point.map(str::to_string),
             bindings,

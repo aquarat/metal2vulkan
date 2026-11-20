@@ -175,6 +175,7 @@ Top-level fields:
 
 | Field | Meaning |
 |---|---|
+| `texture_raster_order_groups` | Fragment texture index and raster order group pairs requiring ordered interlock |
 | `reflection_version` | Schema version for cache invalidation |
 | `descriptor_layout` | Versioned effective set and resource-class binding ranges used by the SPIR-V |
 | `stage` | `Vertex`, `TessellationEvaluation`, `Fragment`, or `Kernel` |

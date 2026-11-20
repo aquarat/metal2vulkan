@@ -400,12 +400,6 @@ pub(in crate::passes) fn rewrite_return(
         }
     }
     if ret_locs.is_empty() {
-        if ctx.uses_fragment_imageblock {
-            return Err(
-                "fragment imageblock entry has no value return at which to end pixel interlock"
-                    .to_string(),
-            );
-        }
         // void return (e.g. a discard-only shader): nothing to do.
         return Ok(());
     }
@@ -950,14 +944,6 @@ pub(in crate::passes) fn rewrite_return(
         let mut replacement = Vec::new();
         for output in &outputs {
             replacement.extend(output.stores(ctx, retval));
-        }
-        if ctx.uses_fragment_imageblock {
-            replacement.push(Instruction::new(
-                Op::EndInvocationInterlockEXT,
-                None,
-                None,
-                vec![],
-            ));
         }
         replacement.push(Instruction::new(Op::Return, None, None, vec![]));
 

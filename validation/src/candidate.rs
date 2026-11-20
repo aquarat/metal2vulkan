@@ -926,7 +926,10 @@ mod platform {
         if !reflection.stencil_members.is_empty() && !context.shader_stencil_export {
             return Err("Vulkan device does not support VK_EXT_shader_stencil_export".into());
         }
-        if reflection.fragment_imageblock.is_some() && !context.fragment_shader_pixel_interlock {
+        if (reflection.fragment_imageblock.is_some()
+            || !reflection.texture_raster_order_groups.is_empty())
+            && !context.fragment_shader_pixel_interlock
+        {
             return Err("Vulkan device does not support VK_EXT_fragment_shader_interlock".into());
         }
         let buffers = create_buffers(context, resources, reflection)?;
