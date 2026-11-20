@@ -1473,6 +1473,7 @@ fn reflection_serde_covers_every_reflection_field() {
         depth_qualifier: None,
         stencil_members: vec![2],
         local_size: Some([8, 8, 1]),
+        max_work_group_size: None,
         kernel_dispatch: Some(KernelDispatch::ThreadsDynamic { offset: 16 }),
         vertex_builtins: Some(VertexBuiltins {
             uses_vertex_index: true,

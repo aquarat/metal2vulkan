@@ -2165,6 +2165,13 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
             crate::translate_sanitized_native_reflected(source, Stage::Fragment, &tmp, options)
                 .unwrap();
         assert_eq!(reflection.texture_raster_order_groups, [(3, 2)]);
+        #[cfg(feature = "serde")]
+        {
+            let encoded = serde_json::to_vec(&reflection).unwrap();
+            let decoded: crate::reflect::ShaderReflection =
+                serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded.texture_raster_order_groups, [(3, 2)]);
+        }
         let asm = disassemble(&spv).unwrap();
         assert!(
             asm.contains(mode)
