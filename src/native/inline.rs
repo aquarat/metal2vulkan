@@ -87,6 +87,52 @@ pub(super) struct PointerConsumerInlining {
     pub(super) requires_relooper: bool,
 }
 
+/// The element types a helper uses at a private pointer parameter's address.
+/// A pointer-to-pointer bitcast preserves that address; a GEP result does not.
+/// In particular a scalar load *through a field GEP* is not a scalar view of
+/// the enclosing allocation.
+fn private_parameter_views(
+    function: &FuncBlock,
+    params: &[String],
+) -> HashMap<usize, HashSet<super::ir::LlType>> {
+    use super::ir::{LlType, LlValue};
+    use super::tir;
+    let mut roots: HashMap<_, _> = params
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, p)| (p, i))
+        .collect();
+    let mut views: HashMap<_, HashSet<_>> = HashMap::new();
+    for line in &function.body {
+        let rhs = tir::rhs_of(line);
+        let opcode = rhs.split_ascii_whitespace().next().unwrap_or("");
+        if let Some((source, _)) = tir::resolve_bitcast(line, opcode) {
+            if let (LlType::Ptr(0), LlValue::Local(base), Some(name)) =
+                (source.ty, source.value, tir::result_name(line))
+            {
+                if let Some(&root) = roots.get(&base) {
+                    roots.insert(name, root);
+                }
+            }
+        }
+        let view = match opcode {
+            "load" => tir::resolve_load_inst(line, opcode).map(|l| (l.ptr, l.result_ty)),
+            "getelementptr" => tir::resolve_gep(line).map(|g| (g.base, g.source_ty)),
+            "store" => tir::resolve_store(line, opcode).map(|(v, p)| (p, v.ty)),
+            _ => None,
+        };
+        if let Some((ptr, ty)) = view {
+            if let (LlType::Ptr(0), LlValue::Local(base)) = (ptr.ty, ptr.value) {
+                if let Some(&root) = roots.get(&base) {
+                    views.entry(root).or_default().insert(ty);
+                }
+            }
+        }
+    }
+    views
+}
+
 /// Inline internal helpers that directly consume a deferred pointer before emission. A
 /// deferred select has no standalone Logical-SPIR-V pointer value when its arms name distinct
 /// buffers; moving its consumer into the caller lets loads/stores replay the select in value space.
@@ -112,10 +158,13 @@ pub(super) fn inline_deferred_pointer_consumers(
                 return None;
             };
             let signature = parse_def_header(&function.header)?;
-            signature.internal.then_some(signature.name)
+            signature
+                .internal
+                .then_some((signature.name, (function, signature.params)))
         })
-        .collect::<HashSet<_>>();
+        .collect::<HashMap<_, _>>();
     let mut selected_consumers = Vec::new();
+    let mut parameter_views = HashMap::new();
     if eligible_callees.is_empty() {
         return PointerConsumerInlining {
             source: san_ll.to_string(),
@@ -134,6 +183,23 @@ pub(super) fn inline_deferred_pointer_consumers(
                 continue;
             }
         }
+        let aggregate_locals: HashMap<_, _> = function
+            .body
+            .iter()
+            .filter_map(|line| {
+                if !super::tir::rhs_of(line).starts_with("alloca ") {
+                    return None;
+                }
+                let ty = super::tir::resolve_alloca_ty(line)?;
+                if !matches!(
+                    ty,
+                    super::ir::LlType::Named(_) | super::ir::LlType::Struct(_)
+                ) {
+                    return None;
+                }
+                Some((super::tir::result_name(line)?, ty))
+            })
+            .collect();
         let deferred_pointers = function
             .body
             .iter()
@@ -151,14 +217,24 @@ pub(super) fn inline_deferred_pointer_consumers(
                 .flatten()
             })
             .collect::<HashSet<_>>();
-        for call in function
-            .body
-            .iter()
-            .filter_map(|line| parse_call(line))
-            .filter(|call| eligible_callees.contains(&call.callee))
-        {
-            for argument in call.args {
-                if deferred_pointers.contains(&argument)
+        for call in function.body.iter().filter_map(|line| parse_call(line)) {
+            let Some((callee, params)) = eligible_callees.get(&call.callee) else {
+                continue;
+            };
+            for (index, argument) in call.args.into_iter().enumerate() {
+                // The post-emission splicer substitutes typed SPIR-V pointers.
+                // That cannot preserve a different view of the same local
+                // aggregate. Inline in AIR instead so storage selection sees
+                // the allocation and its reinterpretations together.
+                let reinterprets_local = aggregate_locals.get(&argument).is_some_and(|allocated| {
+                    let views = parameter_views
+                        .entry(call.callee.clone())
+                        .or_insert_with(|| private_parameter_views(callee, params));
+                    views
+                        .get(&index)
+                        .is_some_and(|types| types.iter().any(|ty| ty != allocated))
+                });
+                if (deferred_pointers.contains(&argument) || reinterprets_local)
                     && !selected_consumers.contains(&(argument.clone(), call.callee.clone()))
                 {
                     selected_consumers.push((argument, call.callee.clone()));
@@ -1924,6 +2000,39 @@ define i32 @main(i32 %0) {
         // Block labels are prefixed.
         assert!(out.contains(".inl0.neg:"), "neg label missing:\n{out}");
         assert!(out.contains(".inl0.done:"), "done label missing:\n{out}");
+    }
+
+    #[test]
+    fn private_allocation_keeps_its_storage_type_at_a_reinterpreting_call() {
+        let src = r#"
+%S = type { <4 x i32> }
+define internal i64 @wide(ptr %p) {
+entry:
+  %alias = bitcast ptr %p to ptr
+  %bits = load i64, ptr %alias
+  ret i64 %bits
+}
+define internal i32 @lane(ptr %p) {
+entry:
+  %field = getelementptr %S, ptr %p, i64 0, i32 0, i32 2
+  %bits = load i32, ptr %field
+  ret i32 %bits
+}
+define i64 @main() {
+entry:
+  %s = alloca %S, align 16
+  store <4 x i32> <i32 1,i32 2,i32 3,i32 4>, ptr %s
+  %a = call i64 @wide(ptr %s)
+  %b = call i32 @lane(ptr %s)
+  %x = zext i32 %b to i64
+  %r = xor i64 %a, %x
+  ret i64 %r
+}
+"#;
+        let plan = inline_deferred_pointer_consumers(src, Some("main"));
+        assert!(plan.requires_relooper);
+        assert!(!plan.source.contains("call i64 @wide"));
+        assert!(plan.source.contains("call i32 @lane"));
     }
 
     // Phi in the CALLER that references the call's block must move to the continuation block when the
