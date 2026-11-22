@@ -340,8 +340,11 @@ impl<'a> SpirvLayout<'a> {
 ///
 /// Scalars use their declared byte width. Vectors keep tight store size and use the source
 /// datalayout's ABI alignment (or LLVM's power-of-two default when no entry was supplied). Arrays
-/// use element alignment with no four-byte floor. Natural structs pack each member at its alignment;
-/// an offset map substitutes exact decoded AIR offsets where the sidecar provides them. A runtime
+/// use element alignment with no four-byte floor. Natural structs pack each member at its alignment
+/// and take the largest member alignment as their own, as LLVM's `StructLayout` does -- again with
+/// no four-byte floor, so a struct of three halves is six bytes aligned to two and the member after
+/// it starts at the next even byte. An offset map substitutes exact decoded AIR offsets where the
+/// sidecar provides them. A runtime
 /// array has one-element extent only with an offset map, matching the final-pass sizing behavior;
 /// the natural producer matcher never treats one as a sized aggregate.
 pub(crate) fn spirv_size_align(
@@ -398,7 +401,7 @@ pub(crate) fn spirv_size_align(
         Op::TypeStruct => {
             let mut cursor = 0u32;
             let mut end = 0u32;
-            let mut max_align = 4u32;
+            let mut max_align = 1u32;
             let explicit_offsets = rule.struct_offsets(ty);
             for (index, operand) in def.operands.iter().enumerate() {
                 let Operand::IdRef(member) = operand else {
@@ -608,6 +611,97 @@ mod tests {
             Some((8, byte_ty))
         );
         assert_eq!(spirv_size_align(struct_ty, &defs, rule), (16, 8));
+    }
+
+    /// A struct is as aligned as its most-aligned member and no more. Flooring it at four bytes
+    /// widened a `{ half, half, half }` member from six bytes to eight, which moved a following
+    /// `[3 x [3 x half]]` from byte 10 to byte 12 and every later member with it.
+    #[test]
+    fn spirv_natural_struct_alignment_is_its_largest_member_alignment() {
+        let half_ty = 1;
+        let uint_ty = 2;
+        let three_const = 3;
+        let halves_ty = 4;
+        let column_ty = 5;
+        let matrix_ty = 6;
+        let outer_ty = 7;
+        let byte_ty = 8;
+        let bytes_ty = 9;
+        let int = |id, bits| {
+            Instruction::new(
+                Op::TypeInt,
+                None,
+                Some(id),
+                vec![Operand::LiteralBit32(bits), Operand::LiteralBit32(0)],
+            )
+        };
+        let array = |id, elem| {
+            Instruction::new(
+                Op::TypeArray,
+                None,
+                Some(id),
+                vec![Operand::IdRef(elem), Operand::IdRef(three_const)],
+            )
+        };
+        let structure = |id, members: &[Word]| {
+            Instruction::new(
+                Op::TypeStruct,
+                None,
+                Some(id),
+                members.iter().copied().map(Operand::IdRef).collect(),
+            )
+        };
+        let defs = HashMap::from([
+            (
+                half_ty,
+                Instruction::new(
+                    Op::TypeFloat,
+                    None,
+                    Some(half_ty),
+                    vec![Operand::LiteralBit32(16)],
+                ),
+            ),
+            (uint_ty, int(uint_ty, 32)),
+            (byte_ty, int(byte_ty, 8)),
+            (
+                three_const,
+                Instruction::new(
+                    Op::Constant,
+                    Some(uint_ty),
+                    Some(three_const),
+                    vec![Operand::LiteralBit32(3)],
+                ),
+            ),
+            (
+                halves_ty,
+                structure(halves_ty, &[half_ty, half_ty, half_ty]),
+            ),
+            (column_ty, array(column_ty, half_ty)),
+            (matrix_ty, array(matrix_ty, column_ty)),
+            (
+                outer_ty,
+                structure(outer_ty, &[uint_ty, halves_ty, matrix_ty, uint_ty]),
+            ),
+            (bytes_ty, structure(bytes_ty, &[byte_ty, byte_ty])),
+        ]);
+        let rule = SpirvLayout::natural(None);
+
+        assert_eq!(spirv_size_align(halves_ty, &defs, rule), (6, 2));
+        assert_eq!(spirv_size_align(matrix_ty, &defs, rule), (18, 2));
+        assert_eq!(spirv_size_align(bytes_ty, &defs, rule), (2, 1));
+        assert_eq!(
+            spirv_struct_member(outer_ty, 1, &defs, rule),
+            Some((4, halves_ty))
+        );
+        assert_eq!(
+            spirv_struct_member(outer_ty, 2, &defs, rule),
+            Some((10, matrix_ty))
+        );
+        assert_eq!(
+            spirv_struct_member(outer_ty, 3, &defs, rule),
+            Some((28, uint_ty))
+        );
+        assert_eq!(spirv_size_align(outer_ty, &defs, rule), (32, 4));
     }
 
     #[test]

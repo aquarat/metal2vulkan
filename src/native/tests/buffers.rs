@@ -11291,6 +11291,67 @@ fn native_three_lane_vector_member_advances_by_its_allocation_size() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A nested struct of three halves is six bytes aligned to two, so the half matrix declared after
+/// it starts at byte 10 and the float after that at byte 28. No `air.struct_type_info` is supplied,
+/// which leaves the datalayout-derived natural layout as the only authority for the block.
+const HALF_STRUCT_BEFORE_HALF_MATRIX_LL: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-n8:16:32"
+target triple = "air64-apple-macosx10.15.0"
+
+%struct.Curve = type { half, half, half }
+%struct.Params = type { i32, %struct.Curve, [3 x [3 x half]], float }
+
+define void @k(ptr addrspace(2) noalias readonly dereferenceable(32) %params, ptr addrspace(1) %out) {
+entry:
+  %mp = getelementptr inbounds %struct.Params, ptr addrspace(2) %params, i64 0, i32 2, i64 0, i64 0
+  %m = load half, ptr addrspace(2) %mp, align 2
+  %tp = getelementptr inbounds %struct.Params, ptr addrspace(2) %params, i64 0, i32 3
+  %t = load float, ptr addrspace(2) %tp, align 4
+  %mf = fpext half %m to float
+  %s = fadd float %mf, %t
+  store float %s, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Params", !"air.arg_name", !"params"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float*", !"air.arg_name", !"out"}
+"#;
+
+#[test]
+fn native_half_struct_member_does_not_push_the_next_member_to_a_four_byte_boundary() {
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_half_struct_before_half_matrix_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv =
+        crate::translate_sanitized_native(HALF_STRUCT_BEFORE_HALF_MATRIX_LL, Stage::Kernel, &tmp)
+            .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let member_offset = |member: u32, offset: u32| {
+        let tail = format!(" {member} Offset {offset}");
+        asm.lines().any(|line| {
+            line.trim_start().starts_with("OpMemberDecorate") && line.trim_end().ends_with(&tail)
+        })
+    };
+    assert!(member_offset(1, 4), "{asm}");
+    assert!(member_offset(2, 10), "{asm}");
+    assert!(member_offset(3, 28), "{asm}");
+    assert!(!member_offset(2, 12), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn native_uchar3_struct_preserves_authoritative_air_offsets() {
     let ll = vector_allocation_stride_with_metadata();

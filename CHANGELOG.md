@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A struct no longer takes a four-byte minimum alignment in the datalayout-derived natural layout.
+  LLVM aligns a struct to its most-aligned member, so `{ half, half, half }` is six bytes aligned
+  to two; the floor made it eight, and a `[3 x [3 x half]]` declared after it was decorated two
+  bytes late, along with every later member of the block. A shader reading a `packed_half3[3]`
+  colour matrix through such a block read it shifted by one element, which rotated the colour
+  channels. This applies wherever the natural layout is the authority, including blocks whose
+  `air.struct_type_info` could not be matched to the emitted type.
 - Reflected translation no longer asks a consumer to create a `VkSampler` at a binding the module
   does not declare. `StaticSampler` is a descriptor translation invents -- nothing in Metal's API
   puts one there, so the only reason a consumer creates it is that this reflection asked. Reflection
