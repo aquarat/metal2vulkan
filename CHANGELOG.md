@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A constexpr sampler whose every sample was lowered to texel fetches is no longer a descriptor.
+  Bicubic filtering and pixel-coordinate sampling have no Vulkan sampler state, so those samples
+  become `OpImageFetch` with the state folded in at translate time -- but the `OpLoad` that carried
+  the sampler to the call stayed behind, read by nothing. It kept the variable in the module, and
+  reflection therefore kept reporting the `StaticSampler` with its state: a consumer was asked to
+  create a `VkSampler` with a bicubic filter, the one thing the lowering exists to avoid, at a
+  binding no instruction samples through. The unconsumed load is now retracted with the
+  placeholder loads, the variable goes with it, and `retract_unbound_static_samplers` stops
+  reporting the state. Samplers still sampled keep their bindings and states -- the interface pass
+  allocates before the retraction. The reflection format is unchanged.
+
 - Reflected translation no longer asks a consumer to create a `VkSampler` at a binding the module
   does not declare. `StaticSampler` is a descriptor translation invents -- nothing in Metal's API
   puts one there, so the only reason a consumer creates it is that this reflection asked. Reflection

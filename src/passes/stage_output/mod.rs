@@ -1010,6 +1010,7 @@ pub(in crate::passes) fn handle_static_sampler(ctx: &mut Ctx) -> Result<(), Stri
         })?;
         decorate_binding(&mut ctx.module, new_var, layout.set, binding);
         ctx.interface_buffer_var(new_var);
+        ctx.static_sampler_vars.insert(new_var);
 
         // Drop the old global variable + its OpName/decorations (a dangling reference to its id would
         // be an undefined forward-reference at validation).

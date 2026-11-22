@@ -1105,3 +1105,80 @@ fn a_constexpr_sampler_no_sample_reads_is_not_reported() {
         assert_eq!(reported.get(binding).copied(), Some(expected));
     }
 }
+
+/// A constexpr sampler whose only sample was lowered to texel fetches is not a descriptor.
+///
+/// Bicubic filtering has no Vulkan sampler state, so a sample through a bicubic constexpr state
+/// becomes sixteen `OpImageFetch` with the weights computed in the shader, and the sampler value
+/// the call carried is read by nothing. Leaving its load in place kept the variable, and
+/// reflection went on reporting the state -- asking a consumer for a `VkSampler` with the one
+/// filter it cannot create, at a binding no instruction samples through. The linear state beside
+/// it is still sampled and must keep its binding and its own words.
+const BICUBIC_CONSTEXPR_SAMPLER: &str = r#"target triple = "spirv-unknown-vulkan1.2"
+
+@__air_sampler_state.1 = internal addrspace(2) constant i64 34901797601023049, align 8
+@__air_sampler_state.2 = internal addrspace(2) constant i64 -9188470239253755319, align 8
+
+define <4 x float> @frag(<4 x float> %position, <2 x float> %coord, ptr addrspace(1) %tex) {
+entry:
+  %sample0 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state.1, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %value0 = extractvalue { <4 x float>, i8 } %sample0, 0
+  %sample1 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state.2, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %value1 = extractvalue { <4 x float>, i8 } %sample1, 0
+  %value = fadd <4 x float> %value0, %value1
+  ret <4 x float> %value
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!7, !8}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.arg_type_name", !"float4"}
+!5 = !{i32 1, !"air.fragment_input", !"generated(coord)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!7 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.1}
+!8 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.2}
+"#;
+
+#[test]
+fn a_constexpr_sampler_lowered_to_fetches_is_not_reported() {
+    let (spirv, reflection) = translate_sanitized_native_reflected(
+        BICUBIC_CONSTEXPR_SAMPLER,
+        Stage::Fragment,
+        &scratch("bicubic_constexpr_sampler"),
+        TransformOptions::default(),
+    )
+    .expect("the bicubic-and-linear fragment translates");
+
+    assert_reflection_covers_declarations("the bicubic fragment", &spirv, &reflection);
+    assert_eq!(
+        assert_invented_descriptors_are_declared("the bicubic fragment", &spirv, &reflection),
+        1,
+        "the sampled linear state is reported and the lowered bicubic one is not"
+    );
+
+    let reported = reflection
+        .bindings
+        .iter()
+        .filter(|binding| binding.kind == ResourceKind::StaticSampler)
+        .filter_map(|binding| {
+            let state = binding.static_sampler?;
+            Some((binding.descriptor?.binding, state.raw_words[0]))
+        })
+        .collect::<Vec<_>>();
+    // The module samples through exactly one sampler, and it is the one reflection reports, with
+    // the linear state's words: retracting the bicubic one renumbered nothing.
+    let sampled = sampler_bindings_in_sample_order(&spirv);
+    assert_eq!(sampled.len(), 1, "only the linear sample reaches a sampler");
+    assert_eq!(
+        reported,
+        vec![(sampled[0], (-9188470239253755319_i64) as u64)],
+        "the surviving state is the linear one, on the binding its sample reads"
+    );
+    // Declared second, so it sits on the band's second binding: the allocation ran before the
+    // retraction and the survivor did not move down.
+    assert_eq!(sampled[0], DEFAULT_DESCRIPTOR_LAYOUT.samplers.start + 1);
+}

@@ -385,6 +385,11 @@ struct Ctx {
     /// unconsumed (see [`stage_input::drop_unconsumed_placeholder_descriptor_loads`]); the ones that
     /// survive are reported to reflection, since no Metal argument would otherwise describe them.
     placeholder_descriptor_vars: HashMap<Word, u32>,
+    /// Sampler variables the interface pass bound for AIR constexpr sampler states. Like a
+    /// placeholder, each is a descriptor only the translator asked for, so its loads are retracted
+    /// when a lowering consumed the state at translate time and left the loaded value unread (see
+    /// [`stage_input::drop_unconsumed_placeholder_descriptor_loads`]).
+    static_sampler_vars: HashSet<Word>,
     /// Loaded sampler value ids with an exact static or pipeline-provided state.
     sampler_states: HashMap<Word, StaticSamplerState>,
     /// Direct loads of runtime sampler bindings that were given pipeline state.
@@ -475,6 +480,7 @@ impl Ctx {
             ambiguous_sampler_states: HashSet::new(),
             default_null_image_vars: HashMap::new(),
             placeholder_descriptor_vars: HashMap::new(),
+            static_sampler_vars: HashSet::new(),
             implicit_imageblock_vars: HashMap::new(),
             fragment_imageblock_vars: HashMap::new(),
             fragment_interlock: options.fragment_interlock,
@@ -2684,8 +2690,9 @@ pub(crate) fn transform_with_options_and_sidecar(
     decorate_ptr_access_chain_base_strides(&mut ctx);
     ctx.module.types_global_values.append(&mut ctx.new_globals);
     // `air.get_read_sampler()` and `air.get_null_texture_*()` each needed a real descriptor to type
-    // their result; where nothing ever consumed that value, retract the synthesis before liveness
-    // runs so the descriptor goes too.
+    // their result, and a constexpr sampler state got one so a sample could name it; where nothing
+    // ever consumed the loaded value, retract the load before liveness runs so the descriptor goes
+    // too.
     stage_input::drop_unconsumed_placeholder_descriptor_loads(&mut ctx);
     // The closures above are the last of this boundary's instruction changes, and any of them can
     // delete a variable's last use. Re-establish global liveness against the finished bodies before

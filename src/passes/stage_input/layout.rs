@@ -379,25 +379,37 @@ fn decorate_layout_recursive(ctx: &mut Ctx, ty: Word, defs: &HashMap<Word, Instr
 /// Metal argument corresponds to it, so a consumer building its layout from `ShaderReflection`
 /// omits a binding the module declares.
 ///
+/// A constexpr sampler state is the third case. `!air.sampler_states` has no Metal argument behind
+/// it either, and the interface pass binds one `OpTypeSampler` per state so a sample can name it.
+/// But a sample whose state Vulkan cannot express as a sampler -- bicubic filtering, or pixel
+/// coordinates -- is lowered to texel fetches with the state folded in at translate time, and the
+/// load that carried the sampler to the call is left feeding nothing. That descriptor is worse than
+/// unnecessary: reflection reports the state with it, so a consumer is asked to create a `VkSampler`
+/// with exactly the filter the lowering existed to avoid. `Ctx::static_sampler_vars` registers
+/// those variables; reflection then stops reporting the ones the module no longer declares.
+///
 /// This is not general dead-code elimination, which this pipeline deliberately does not do: it
 /// retracts descriptors the translator itself synthesized, and only where the synthesis turned out
 /// to be unnecessary. A load whose result IS consumed keeps its descriptor. Dropping the loads is
 /// enough — `drop_unreferenced_global_variables` then removes each variable, its decorations, and
 /// its entry-point interface entry.
 ///
-/// The rule is stated over `Ctx::placeholder_descriptor_vars` rather than over one named variable,
-/// so a third synthesized placeholder is covered by registering it, not by copying this pass.
+/// The rule is stated over `Ctx::placeholder_descriptor_vars` and `Ctx::static_sampler_vars` rather
+/// than over one named variable, so another synthesized descriptor is covered by registering it,
+/// not by copying this pass.
 pub(in crate::passes) fn drop_unconsumed_placeholder_descriptor_loads(ctx: &mut Ctx) {
-    if ctx.placeholder_descriptor_vars.is_empty() {
+    if ctx.placeholder_descriptor_vars.is_empty() && ctx.static_sampler_vars.is_empty() {
         return;
     }
     let referenced = crate::passes::module_cleanup::function_referenced_ids(&ctx.module);
     let placeholders = std::mem::take(&mut ctx.placeholder_descriptor_vars);
+    let static_samplers = &ctx.static_sampler_vars;
     let unconsumed_load = |instruction: &Instruction| {
         instruction.class.opcode == Op::Load
             && matches!(
                 instruction.operands.first(),
-                Some(Operand::IdRef(variable)) if placeholders.contains_key(variable)
+                Some(Operand::IdRef(variable))
+                    if placeholders.contains_key(variable) || static_samplers.contains(variable)
             )
             && instruction
                 .result_id
