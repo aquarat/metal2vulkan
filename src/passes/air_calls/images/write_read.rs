@@ -8,9 +8,19 @@ use super::*;
 /// `(image, coord, face, texel, lod, access)`, and array writes as
 /// `(image, coord, layer, texel, lod, access)`. We coerce float writes to `<4 x float>` and integer
 /// writes to the storage image's signedness, while the coord becomes the integer coordinate shape the
-/// image expects. Anything we can't express (non-storage image, unexpected texel/coord shape, a LOD
-/// operand a basic storage image can't take) -> Err so the shader FALLBACKs cleanly rather than
-/// emitting an invalid OpImageWrite.
+/// image expects. Anything we can't express (non-storage image, unexpected texel/coord shape) -> Err
+/// so the shader FALLBACKs cleanly rather than emitting an invalid OpImageWrite.
+///
+/// KNOWN GAP — the `lod` operand is not read. `OpImageWrite` has no level operand and a storage
+/// descriptor is one level, so the write is emitted against the bound image whatever level the
+/// function named, and reflection does not say that a level was named. That is exact only for a
+/// constant `lod` of 0. A kernel that fills a mip chain level by level (`target.write(c, p, lod)`
+/// with `lod` loaded from a buffer) therefore writes every level into whichever level the consumer
+/// bound — in practice the base — and the same holds for `air.get_width/height_texture_*(image,
+/// lod)` on a storage image, which answer the bound level's extent. This comment used to claim such
+/// a LOD was refused; it never was. Closing it needs the level to reach the consumer: either a
+/// refusal for a `lod` that is not a constant 0, or a per-level descriptor array indexed by `lod`
+/// with reflection naming it, so the consumer binds one view per level.
 pub(in crate::passes) fn lower_write(
     ctx: &mut Ctx,
     name: &str,
