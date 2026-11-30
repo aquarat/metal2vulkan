@@ -11,16 +11,8 @@ use super::*;
 /// image expects. Anything we can't express (non-storage image, unexpected texel/coord shape) -> Err
 /// so the shader FALLBACKs cleanly rather than emitting an invalid OpImageWrite.
 ///
-/// KNOWN GAP — the `lod` operand is not read. `OpImageWrite` has no level operand and a storage
-/// descriptor is one level, so the write is emitted against the bound image whatever level the
-/// function named, and reflection does not say that a level was named. That is exact only for a
-/// constant `lod` of 0. A kernel that fills a mip chain level by level (`target.write(c, p, lod)`
-/// with `lod` loaded from a buffer) therefore writes every level into whichever level the consumer
-/// bound — in practice the base — and the same holds for `air.get_width/height_texture_*(image,
-/// lod)` on a storage image, which answer the bound level's extent. This comment used to claim such
-/// a LOD was refused; it never was. Closing it needs the level to reach the consumer: either a
-/// refusal for a `lod` that is not a constant 0, or a per-level descriptor array indexed by `lod`
-/// with reflection naming it, so the consumer binds one view per level.
+/// A storage descriptor exposes one level. Record the AIR level as a binding obligation: consumers
+/// opting into uniform-level reflection must resolve it before dispatch. Other levels are refused.
 pub(in crate::passes) fn lower_write(
     ctx: &mut Ctx,
     name: &str,
@@ -79,6 +71,11 @@ pub(in crate::passes) fn lower_write(
     };
 
     let coord32 = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
+    if dim != Dim::DimBuffer {
+        let lod_index = if arrayed || dim == Dim::DimCube { 4 } else { 3 };
+        let lod = *args.get(lod_index).ok_or("storage_image_level_missing")?;
+        ctx.storage_image_level_uses.push((img, lod));
+    }
 
     let texel32 = match comp {
         crate::passes::ImageComp::Float => match vector_shape(ctx, texel) {
@@ -350,6 +347,10 @@ pub(in crate::passes) fn lower_read(
         )
     };
     let mut out = vec![];
+    if image_is_storage(ctx, img) && dim != Dim::DimBuffer {
+        let lod = lod.ok_or("storage_image_level_missing")?;
+        ctx.storage_image_level_uses.push((img, lod));
+    }
     // OpImageFetch's result vector component type must match the image's sampled type. For integer
     // textures the fetch yields v4uint/v4int, not v4float.
     let fetch_v4 = image_fetch_v4(ctx, img, v4);

@@ -17,6 +17,9 @@ pub(in crate::passes) fn query_image_size(
     };
     let size = ctx.module.fresh_id();
     let query_op = image_size_query_op(ctx, img);
+    if image_is_storage(ctx, img) {
+        ctx.storage_image_level_uses.push((img, lod));
+    }
     let mut ops = vec![Operand::IdRef(img)];
     if query_op == Op::ImageQuerySizeLod {
         ops.push(Operand::IdRef(lod));
@@ -37,6 +40,9 @@ pub(in crate::passes) fn push_image_read_or_fetch(
     let mut ops = vec![Operand::IdRef(img), Operand::IdRef(coord)];
     let op = if image_is_storage(ctx, img) {
         ctx.require_runtime_storage_image_use(img, RuntimeStorageImageUse::Read)?;
+        if let Some(lod) = lod {
+            ctx.storage_image_level_uses.push((img, lod));
+        }
         Op::ImageRead
     } else {
         if let Some(lod) = lod {

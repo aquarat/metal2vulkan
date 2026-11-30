@@ -31,6 +31,8 @@ pub(in crate::passes) fn lower_atomic_texture_fetch_max(
         return Err(format!("{name} requires an unsigned integer storage image"));
     }
     ctx.require_runtime_storage_image_use(image, RuntimeStorageImageUse::Atomic)?;
+    let base_level = ctx.const_uint(0);
+    ctx.storage_image_level_uses.push((image, base_level));
     let image_pointer = if value_is_pointer(ctx, image) {
         image
     } else {

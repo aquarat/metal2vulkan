@@ -1,12 +1,15 @@
 # Shader reflection for consumers
 
 When metal2vulkan translates Metal AIR or sanitized LLVM IR, it has two authoritative sources of
-consumer information:
+consumer information, plus binding obligations retained during lowering:
 
 - AIR metadata plus the translator's shared descriptor ABI define resources and stage interfaces.
 - Read-only analysis of the final constructed SPIR-V module defines conservative buffer byte
   footprints. It consumes the same owned module that supplies the returned bytes; it does not parse
   serialized output back into a second module.
+- AIR storage-image level operands are retained before lowering removes them. When the consumer
+  opts into uniform-level binding, their buffer addresses are resolved by the buffer-footprint
+  analyzer and published with the executable.
 
 Both are exposed as [`ShaderReflection`](../src/reflect/mod.rs), so a host does not need to reparse
 AIR or build a second general-purpose SPIR-V reflection path. Reflection remains **byte-neutral**:
@@ -72,7 +75,7 @@ metal2vulkan = { version = "0.1", features = ["serde"] }
 ```
 
 `ShaderReflection` and its nested types derive `Serialize`/`Deserialize` under that feature. The
-current `REFLECTION_VERSION` is `39`. Serialized Rust enums use serde's externally tagged default:
+current `REFLECTION_VERSION` is `43`. Serialized Rust enums use serde's externally tagged default:
 unit variants are strings (for example `"Unbounded"`), while data variants are objects (for example
 `{ "Object": { "bytes": 288 } }`). Optional fields serialize as `null`.
 
@@ -80,6 +83,34 @@ Persist SPIR-V and reflection together. Invalidate both when `reflection_version
 cache may contain older schemas, inspect `reflection_version` as generic JSON—or store it in the
 cache envelope—before deserializing the strongly typed current structure, because a newly required
 field can make old JSON fail deserialization.
+
+## Uniform storage-image levels
+
+Vulkan storage-image descriptors expose one level. By default a nonzero or dynamic AIR storage
+LOD is refused as `storage_image_level_requires_consumer`; it is never silently discarded.
+
+`TransformOptions::uniform_storage_image_levels` opts into a dispatch-time binding contract.
+Use executable translation with reflection, not metadata-only reflection. For each entry in
+`ShaderReflection::storage_image_levels`, the consumer must:
+
+1. Resolve `source`: either a constant or a little-endian integer at a fixed byte offset in a
+   reflected buffer descriptor. `StorageImageLevelScalar` owns the width and decoding. Buffer
+   footprints include this host-consumed operand even if shader optimization removes its load.
+2. Read exactly the immutable input bytes supplied to that dispatch. Do not read a later version
+   of the guest buffer. Buffer-dependent levels in shaders that write buffers are refused.
+3. Refuse values outside the bound texture/view's level count, and values at least 32. Signed
+   widening and unsigned widening agree for every admitted mip index; negative narrow values
+   consequently fail this bounds check too.
+4. Bind the selected single-level storage view, and publish/write back that level on completion.
+   All storage reads, writes and dimension queries on that binding must select the same source;
+   conflicts are refused as `storage_image_level_conflict`.
+
+The supported dynamic sources are scalar integer loads, constant vector-lane extraction, and
+integer widening/copy/bitcast paths whose byte identity is established. Invocation-dependent,
+indirect, arithmetic or otherwise unrepresented sources refuse as `storage_image_level_not_uniform`.
+Nonzero levels through texture-handle arrays or ambiguous image origins are not represented.
+An absent level obligation means the ordinary base-level binding contract. Sampled images still
+carry their full chain: their LOD and size queries execute in the shader normally.
 
 ## Descriptor ABI (binding map)
 

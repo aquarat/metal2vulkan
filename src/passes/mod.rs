@@ -55,6 +55,9 @@ pub struct TransformOptions {
     /// with its payload at offset zero. `Workgroups` explicitly asserts that every dispatched
     /// workgroup is complete.
     pub kernel_dispatch: Option<crate::reflect::KernelDispatch>,
+    /// Resolve reflected uniform storage-image levels before dispatch and bind the selected view.
+    /// Without this consumer contract only level zero is accepted.
+    pub uniform_storage_image_levels: bool,
     /// M-D2: lower `air.simd_{sum,min,max,and,or,xor}` REDUCE as a `GroupNonUniform ClusteredReduce`
     /// over a 32-lane cluster (Metal's simdgroup width) instead of a whole-subgroup Reduce, so a
     /// driver whose subgroup is WIDER than 32 still reduces over exactly the 32 lanes Apple's `simd_*`
@@ -88,6 +91,7 @@ impl Default for TransformOptions {
             fragment_interlock: FragmentInterlock::Pixel,
             kernel_local_size: [64, 1, 1],
             kernel_dispatch: None,
+            uniform_storage_image_levels: false,
             simd_cluster32: false,
             denorm_flush_to_zero_f32: false,
             raster_sample_count: None,
@@ -345,6 +349,8 @@ struct Ctx {
     /// `materialize_texture_array_loads` reads it to turn each `OpLoad` of a handle from a
     /// dynamically-indexed array element into `OpAccessChain %arrayvar %idx` + `OpLoad %image`.
     image_array_vars: HashMap<Word, (Word, (Dim, bool), ImageComp, bool)>,
+    storage_image_level_uses: Vec<(Word, Word)>,
+    uniform_storage_image_levels: bool,
     /// StorageBuffer descriptor variables introduced for AIR buffer parameters. Retained until the
     /// memory phase has consumed every source-shaped access so resource construction can omit only
     /// dead pointer projections rooted at an exact bound buffer.
@@ -456,6 +462,8 @@ impl Ctx {
             image_multisampled: HashSet::new(),
             image_storage: HashSet::new(),
             image_array_vars: HashMap::new(),
+            storage_image_level_uses: Vec::new(),
+            uniform_storage_image_levels: options.uniform_storage_image_levels,
             bound_buffer_vars: HashSet::new(),
             null_image_values: HashSet::new(),
             laid_out: HashSet::new(),
@@ -2362,6 +2370,7 @@ pub(crate) struct Transformed {
     /// Bindings of descriptors the passes synthesized with no Metal argument behind them, still
     /// present at this boundary. Reflection reports these; nothing else describes them.
     pub(crate) placeholder_descriptor_bindings: Vec<u32>,
+    pub(crate) storage_image_levels: Vec<crate::reflect::StorageImageLevel>,
 }
 
 pub(crate) fn transform_with_options_and_sidecar(
@@ -2460,6 +2469,35 @@ pub(crate) fn transform_with_options_and_sidecar(
     let air_lowering = lower_air_calls(&mut ctx, entry_idx);
     ctx.phase_value_types = None;
     air_lowering?;
+    let zero_levels: HashSet<_> = ctx
+        .module
+        .types_global_values
+        .iter()
+        .chain(ctx.new_globals.iter())
+        .filter(|inst| {
+            inst.class.opcode == Op::ConstantNull
+                || (inst.class.opcode == Op::Constant
+                    && inst.operands == [Operand::LiteralBit32(0)])
+        })
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    let storage_image_levels = if ctx
+        .storage_image_level_uses
+        .iter()
+        .all(|(_, lod)| zero_levels.contains(lod))
+    {
+        Vec::new()
+    } else {
+        let mut module = ctx.module.clone();
+        module
+            .types_global_values
+            .extend(ctx.new_globals.iter().cloned());
+        crate::reflect::resolve_storage_image_levels(
+            &module,
+            &ctx.storage_image_level_uses,
+            ctx.uniform_storage_image_levels,
+        )?
+    };
     // AIR calls can materialize opaque handles after interface binding's earlier resource-wrapper
     // collapse (notably `air.get_null_texture_*`). Re-establish the same aggregate invariant for
     // those late values before any subsequent pass observes their former pointer-shaped fields.
@@ -2706,6 +2744,7 @@ pub(crate) fn transform_with_options_and_sidecar(
         module: ctx.module,
         sidecar: ctx.emit_sidecar,
         placeholder_descriptor_bindings,
+        storage_image_levels,
     })
 }
 

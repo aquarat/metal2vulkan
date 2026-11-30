@@ -1507,6 +1507,7 @@ fn reflection_serde_covers_every_reflection_field() {
                 lod_bias: 0.0,
             },
         }],
+        storage_image_levels: vec![],
         runtime_storage_image_specializations: vec![RuntimeStorageImageSpecialization {
             metal_index: 1,
             state: RuntimeStorageImageState {
