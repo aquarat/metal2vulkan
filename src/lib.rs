@@ -707,6 +707,30 @@ fn translate_sanitized_native_reflected_with_layout(
     // asking for a descriptor nothing can read.
     reflection.retract_unbound_static_samplers(&finished.module);
     reflection.add_buffer_footprints(&finished.module)?;
+    reflection.storage_image_levels = finished.storage_image_levels;
+    for level in &reflection.storage_image_levels {
+        if let reflect::StorageImageLevelSource::Buffer {
+            descriptor,
+            offset,
+            scalar,
+        } = level.source
+        {
+            let binding = reflection
+                .bindings
+                .iter_mut()
+                .find(|b| b.descriptor == Some(descriptor))
+                .ok_or("storage_image_level_buffer_missing")?;
+            binding.access = Some(reflect::ResourceAccess::ReadOnly);
+            binding
+                .footprint
+                .get_or_insert_with(Default::default)
+                .static_ranges
+                .push(reflect::BufferByteRange {
+                    offset,
+                    size: scalar.bytes() as u64,
+                });
+        }
+    }
     reflection.validate_descriptor_abi()?;
     Ok((finished.bytes, reflection))
 }
@@ -838,16 +862,22 @@ struct FinishedModule {
     /// to those this module still declares. Only the passes know these exist; reflection reports
     /// them from here so a consumer's descriptor-set layout covers them.
     placeholder_descriptor_bindings: Vec<u32>,
+    storage_image_levels: Vec<reflect::StorageImageLevel>,
 }
 
 impl FinishedModule {
     /// Seal one finished owned module and its only serialized representation together.
-    fn new(module: Module, placeholder_descriptor_bindings: Vec<u32>) -> Self {
+    fn new(
+        module: Module,
+        placeholder_descriptor_bindings: Vec<u32>,
+        storage_image_levels: Vec<reflect::StorageImageLevel>,
+    ) -> Self {
         let bytes = assemble_finished_module(&module);
         Self {
             module,
             bytes,
             placeholder_descriptor_bindings,
+            storage_image_levels,
         }
     }
 }
@@ -963,6 +993,7 @@ fn finish_module(
         module: mut out,
         mut sidecar,
         placeholder_descriptor_bindings,
+        storage_image_levels,
     } = passes::transform_with_options_and_sidecar(
         emitted.module,
         emitted.sidecar,
@@ -1051,7 +1082,7 @@ fn finish_module(
         .into_iter()
         .filter(|binding| declared.contains(binding))
         .collect::<Vec<_>>();
-    let finished = FinishedModule::new(out, placeholder_descriptor_bindings);
+    let finished = FinishedModule::new(out, placeholder_descriptor_bindings, storage_image_levels);
     if retry_debug {
         eprintln!("[retry-debug] finish: assembly complete");
     }

@@ -16,6 +16,85 @@ use crate::{disassemble, meta, tools};
 use spirv::{Decoration, Op, Scope, SelectionControl, StorageClass, Word};
 use std::collections::{HashMap, HashSet};
 
+#[test]
+fn storage_write_reflects_a_uniform_buffer_level() {
+    let ll = r#"
+define void @write_level(ptr addrspace(1) %image, ptr addrspace(2) readonly %params) {
+entry:
+  %p = getelementptr i32, ptr addrspace(2) %params, i32 1
+  %lod = load i32, ptr addrspace(2) %p, align 4
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %image, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 %lod, i32 2)
+  ret void
+}
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @write_level, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"image"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"uint", !"air.arg_name", !"params"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("uniform_storage_level_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let options = crate::passes::TransformOptions {
+        uniform_storage_image_levels: true,
+        ..Default::default()
+    };
+    let (bytes, reflection) =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, &tmp, options).unwrap();
+    assert_eq!(reflection.storage_image_levels.len(), 1);
+    assert_eq!(
+        reflection.storage_image_levels[0].source,
+        crate::reflect::StorageImageLevelSource::Buffer {
+            descriptor: crate::reflect::DescriptorLocation {
+                set: 0,
+                binding: 0,
+                count: 1
+            },
+            offset: 4,
+            scalar: crate::reflect::StorageImageLevelScalar::U32,
+        }
+    );
+    tools::spirv_val_bytes(&bytes, &tmp).unwrap();
+    let packed = ll.replace(
+        "%p = getelementptr i32, ptr addrspace(2) %params, i32 1\n  %lod = load i32, ptr addrspace(2) %p, align 4",
+        "%v = load <2 x i16>, ptr addrspace(2) %params, align 4\n  %short = extractelement <2 x i16> %v, i32 1\n  %lod = sext i16 %short to i32\n  %width = call i32 @air.get_width_texture_2d(ptr addrspace(1) %image, i32 %lod)",
+    ).replace("i32 %lod, i32 2", "i16 %short, i32 2")
+        .replace("<4 x float>, i32, i32)", "<4 x float>, i16, i32)\ndeclare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)");
+    let (bytes, reflection) =
+        crate::translate_sanitized_native_reflected(&packed, Stage::Kernel, &tmp, options).unwrap();
+    assert_eq!(
+        reflection.storage_image_levels[0].source,
+        crate::reflect::StorageImageLevelSource::Buffer {
+            descriptor: crate::reflect::DescriptorLocation {
+                set: 0,
+                binding: 0,
+                count: 1
+            },
+            offset: 2,
+            scalar: crate::reflect::StorageImageLevelScalar::U16,
+        }
+    );
+    tools::spirv_val_bytes(&bytes, &tmp).unwrap();
+    let error =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, &tmp, Default::default())
+            .unwrap_err();
+    assert!(
+        error.contains("storage_image_level_requires_consumer"),
+        "{error}"
+    );
+    let conflicting = ll.replace("ret void", "call void @air.write_texture_2d.v4f32(ptr addrspace(1) %image, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 0, i32 2)\n  ret void");
+    let error =
+        crate::translate_sanitized_native_reflected(&conflicting, Stage::Kernel, &tmp, options)
+            .unwrap_err();
+    assert!(error.contains("storage_image_level_conflict"), "{error}");
+    let indirect = ll.replace("%p = getelementptr i32, ptr addrspace(2) %params, i32 1", "%index = load i32, ptr addrspace(2) %params\n  %p = getelementptr i32, ptr addrspace(2) %params, i32 %index");
+    let error =
+        crate::translate_sanitized_native_reflected(&indirect, Stage::Kernel, &tmp, options)
+            .unwrap_err();
+    assert!(error.contains("storage_image_level_not_uniform"), "{error}");
+    std::fs::remove_dir_all(tmp).unwrap();
+}
 fn runtime_sampler_state(
     coordinates: crate::reflect::SamplerCoordinates,
     filter: crate::reflect::SamplerFilter,

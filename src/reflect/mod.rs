@@ -88,7 +88,8 @@ mod footprint;
 /// reads leaves a variable nothing references, which the module drops; reflection still asked a
 /// consumer to create a `VkSampler` there. 112 such bindings in 60 of the 2880-source sample.
 /// v42 carries fragment texture raster order groups from the active entry arguments.
-pub const REFLECTION_VERSION: u32 = 42;
+/// v43 carries consumer-resolved uniform storage-image level obligations.
+pub const REFLECTION_VERSION: u32 = 43;
 
 /// Size in bytes of the twelve tightly packed `u32` values used by exact-thread dispatches: thread
 /// grid, thread base, threadgroup base, and total threadgroup grid (three dimensions each).
@@ -771,6 +772,58 @@ pub struct BufferByteRange {
     pub offset: u64,
     pub size: u64,
 }
+
+/// Uniform level selected for a single-level Vulkan storage-image descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StorageImageLevelSource {
+    Constant(u32),
+    /// Read an integer from the same immutable bytes supplied to the dispatch. The consumer must
+    /// reject values outside the image's level count (and at least 32); sign extension cannot change
+    /// any admitted level, so signed and unsigned widening share this obligation.
+    Buffer {
+        descriptor: DescriptorLocation,
+        offset: u64,
+        scalar: StorageImageLevelScalar,
+    },
+}
+
+/// Width of an integer level operand in a dispatch input buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StorageImageLevelScalar {
+    U8,
+    U16,
+    U32,
+}
+
+impl StorageImageLevelScalar {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
+
+    pub fn read(self, bytes: &[u8]) -> Option<u32> {
+        Some(match self {
+            Self::U8 => u32::from(*bytes.first()?),
+            Self::U16 => u32::from(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?)),
+            Self::U32 => u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),
+        })
+    }
+}
+
+/// All level-bearing operations on this descriptor require the same selected level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StorageImageLevel {
+    pub descriptor: DescriptorLocation,
+    pub source: StorageImageLevelSource,
+}
+
+pub(crate) use footprint::resolve_storage_image_levels;
 
 /// One buffer access at `base_offset + sum(index * stride)`, spanning `access_size` bytes.
 ///
@@ -1779,6 +1832,9 @@ pub struct ShaderReflection {
     /// this reflection.
     #[cfg_attr(feature = "serde", serde(default))]
     pub runtime_storage_image_specializations: Vec<RuntimeStorageImageSpecialization>,
+    /// Consumer-resolved level obligations, enabled by `TransformOptions::uniform_storage_image_levels`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub storage_image_levels: Vec<StorageImageLevel>,
     /// Metal `[[function_constant(N)]]` inventory (index/name/type), so a consumer can discover the
     /// module's spec-ids without scanning SPIR-V. Populated by the reflected translate paths; empty
     /// when reflection is built directly from meta (the `from_*` builders do not scan IR).
@@ -2676,6 +2732,7 @@ impl ShaderReflection {
             datalayout: None,
             runtime_sampler_specializations: Vec::new(),
             runtime_storage_image_specializations: Vec::new(),
+            storage_image_levels: Vec::new(),
             function_constants: Vec::new(),
         }
     }
@@ -2845,6 +2902,7 @@ impl ShaderReflection {
             datalayout: None,
             runtime_sampler_specializations: Vec::new(),
             runtime_storage_image_specializations: Vec::new(),
+            storage_image_levels: Vec::new(),
             function_constants: Vec::new(),
         }
     }
@@ -3024,6 +3082,7 @@ impl ShaderReflection {
             datalayout: None,
             runtime_sampler_specializations: Vec::new(),
             runtime_storage_image_specializations: Vec::new(),
+            storage_image_levels: Vec::new(),
             function_constants: Vec::new(),
         }
     }

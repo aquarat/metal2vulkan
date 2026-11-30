@@ -18,6 +18,224 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const MAX_ADDRESS_ALTERNATIVES_PER_POINTER: usize = 4096;
 const MAX_FOOTPRINT_RECORDS_PER_BINDING: usize = 16_384;
 
+/// Resolve the retained AIR level operands while their SSA definitions still exist. The same
+/// address analysis that owns buffer footprints owns the byte offset of a uniform level load.
+pub(crate) fn resolve_storage_image_levels(
+    module: &Module,
+    uses: &[(Word, Word)],
+    enabled: bool,
+) -> Result<Vec<super::StorageImageLevel>, String> {
+    use super::{StorageImageLevel, StorageImageLevelSource};
+    if uses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decorations = Decorations::from_module(module);
+    let targets = decorations
+        .bindings
+        .iter()
+        .filter_map(|(id, binding)| {
+            Some(DescriptorKey {
+                set: *decorations.descriptor_sets.get(id)?,
+                binding: *binding,
+            })
+        })
+        .collect();
+    let mut analyzer = Analyzer::new(module, &targets);
+    let analysis = analyzer.analyze();
+    let mut levels: Vec<StorageImageLevel> = Vec::new();
+    for &(image, lod) in uses {
+        let source = if let Some(value) = analyzer.scalar_expr(lod).filter(|e| e.terms.is_empty()) {
+            StorageImageLevelSource::Constant(
+                u32::try_from(value.constant).map_err(|_| "storage_image_level_out_of_range")?,
+            )
+        } else {
+            if !enabled {
+                return Err("storage_image_level_requires_consumer".into());
+            }
+            let mut value = lod;
+            let mut visited = HashSet::new();
+            let mut lane_offset = 0;
+            let mut scalar = None;
+            let load = loop {
+                if !visited.insert(value) {
+                    return Err("storage_image_level_not_uniform".into());
+                }
+                let def = analyzer
+                    .definitions
+                    .get(&value)
+                    .ok_or("storage_image_level_not_uniform")?;
+                if matches!(
+                    def.class.opcode,
+                    Op::CopyObject | Op::Bitcast | Op::SConvert | Op::UConvert
+                ) {
+                    let source = def
+                        .operands
+                        .first()
+                        .and_then(id_ref)
+                        .ok_or("storage_image_level_not_uniform")?;
+                    if scalar.is_some() && matches!(def.class.opcode, Op::CopyObject | Op::Bitcast)
+                    {
+                        let before = analyzer
+                            .value_types
+                            .get(&source)
+                            .and_then(|ty| analyzer.type_span(*ty, &mut HashSet::new()));
+                        let after = def
+                            .result_type
+                            .and_then(|ty| analyzer.type_span(ty, &mut HashSet::new()));
+                        if before.is_none() || before != after {
+                            return Err("storage_image_level_not_uniform".into());
+                        }
+                        value = source;
+                        continue;
+                    }
+                    let source_width = analyzer
+                        .value_types
+                        .get(&source)
+                        .and_then(|ty| analyzer.integer_width(*ty))
+                        .ok_or("storage_image_level_not_uniform")?;
+                    let width = def
+                        .result_type
+                        .and_then(|ty| analyzer.integer_width(ty))
+                        .ok_or("storage_image_level_not_uniform")?;
+                    if source_width > width || width > 32 {
+                        return Err("storage_image_level_not_uniform".into());
+                    }
+                    value = def
+                        .operands
+                        .first()
+                        .and_then(id_ref)
+                        .ok_or("storage_image_level_not_uniform")?;
+                } else if def.class.opcode == Op::CompositeExtract && def.operands.len() == 2 {
+                    let vector = def
+                        .operands
+                        .first()
+                        .and_then(id_ref)
+                        .ok_or("storage_image_level_not_uniform")?;
+                    let Some(Operand::LiteralBit32(lane)) = def.operands.get(1) else {
+                        return Err("storage_image_level_not_uniform".into());
+                    };
+                    let vector_type = analyzer
+                        .value_types
+                        .get(&vector)
+                        .and_then(|ty| analyzer.definitions.get(ty))
+                        .ok_or("storage_image_level_not_uniform")?;
+                    let [Operand::IdRef(element), Operand::LiteralBit32(count)] =
+                        vector_type.operands.as_slice()
+                    else {
+                        return Err("storage_image_level_not_uniform".into());
+                    };
+                    if vector_type.class.opcode != Op::TypeVector
+                        || lane >= count
+                        || scalar.is_some()
+                    {
+                        return Err("storage_image_level_not_uniform".into());
+                    }
+                    if let Some(constructed) = analyzer
+                        .definitions
+                        .get(&vector)
+                        .filter(|def| def.class.opcode == Op::CompositeConstruct)
+                    {
+                        value = constructed
+                            .operands
+                            .get(*lane as usize)
+                            .and_then(id_ref)
+                            .ok_or("storage_image_level_not_uniform")?;
+                        continue;
+                    }
+                    let element = analyzer
+                        .level_scalar(*element)
+                        .ok_or("storage_image_level_not_uniform")?;
+                    lane_offset = u64::from(*lane) * element.bytes() as u64;
+                    scalar = Some(element);
+                    value = vector;
+                } else {
+                    break *def;
+                }
+            };
+            let scalar = scalar
+                .or_else(|| load.result_type.and_then(|ty| analyzer.level_scalar(ty)))
+                .ok_or("storage_image_level_not_uniform")?;
+            if load.class.opcode != Op::Load {
+                return Err("storage_image_level_not_uniform".into());
+            }
+            let pointer = load
+                .operands
+                .first()
+                .and_then(id_ref)
+                .ok_or("storage_image_level_not_uniform")?;
+            let addresses = analyzer
+                .pointer_addresses
+                .get(&pointer)
+                .ok_or("storage_image_level_not_uniform")?;
+            let [address] = addresses.as_slice() else {
+                return Err("storage_image_level_not_uniform".into());
+            };
+            let offset = address
+                .offset
+                .as_ref()
+                .filter(|e| e.terms.is_empty())
+                .ok_or("storage_image_level_not_uniform")?;
+            if analysis.observed.values().any(|access| access.writes) {
+                return Err("storage_image_level_mutable_buffer".into());
+            }
+            StorageImageLevelSource::Buffer {
+                descriptor: DescriptorLocation {
+                    set: address.root.set,
+                    binding: address.root.binding,
+                    count: 1,
+                },
+                offset: offset
+                    .constant
+                    .checked_add(lane_offset)
+                    .ok_or("storage_image_level_not_uniform")?,
+                scalar,
+            }
+        };
+        if !enabled && source != StorageImageLevelSource::Constant(0) {
+            return Err("storage_image_level_requires_consumer".into());
+        }
+        // Ordinary level-zero users need no new consumer contract, including descriptor arrays.
+        if !enabled {
+            continue;
+        }
+        let mut root = image;
+        let mut visited = HashSet::new();
+        while !decorations.bindings.contains_key(&root) {
+            if !visited.insert(root) {
+                return Err("storage_image_level_image_origin".into());
+            }
+            let def = analyzer
+                .definitions
+                .get(&root)
+                .ok_or("storage_image_level_image_origin")?;
+            if !matches!(def.class.opcode, Op::Load | Op::CopyObject) {
+                return Err("storage_image_level_image_origin".into());
+            }
+            root = def
+                .operands
+                .first()
+                .and_then(id_ref)
+                .ok_or("storage_image_level_image_origin")?;
+        }
+        let descriptor = DescriptorLocation {
+            count: 1,
+            set: *decorations
+                .descriptor_sets
+                .get(&root)
+                .ok_or("storage_image_level_image_origin")?,
+            binding: decorations.bindings[&root],
+        };
+        if let Some(previous) = levels.iter().find(|level| level.descriptor == descriptor) {
+            if previous.source != source {
+                return Err("storage_image_level_conflict".into());
+            }
+        } else {
+            levels.push(StorageImageLevel { descriptor, source });
+        }
+    }
+    Ok(levels)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DescriptorKey {
     set: u32,
@@ -224,6 +442,26 @@ fn binding_supports_footprint(binding: &ResourceBinding) -> bool {
 }
 
 impl<'a> Analyzer<'a> {
+    fn integer_width(&self, ty: Word) -> Option<u32> {
+        let def = self.definitions.get(&ty)?;
+        if def.class.opcode != Op::TypeInt {
+            return None;
+        }
+        match def.operands.first()? {
+            Operand::LiteralBit32(width) => Some(*width),
+            _ => None,
+        }
+    }
+
+    fn level_scalar(&self, ty: Word) -> Option<super::StorageImageLevelScalar> {
+        use super::StorageImageLevelScalar::*;
+        match self.integer_width(ty)? {
+            8 => Some(U8),
+            16 => Some(U16),
+            32 => Some(U32),
+            _ => None,
+        }
+    }
     fn new(module: &'a Module, targets: &BTreeSet<DescriptorKey>) -> Self {
         let definitions = module
             .all_inst_iter()
