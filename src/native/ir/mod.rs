@@ -1066,7 +1066,7 @@ mod layout_abi_tests {
         ]);
         assert!(m.air_metadata_requires_byte_view(&overlapping));
 
-        let stride_overlap = AirType::Struct(vec![
+        let short_aligned_array = AirType::Struct(vec![
             AirMember {
                 offset: 0,
                 ty: AirType::Array {
@@ -1088,7 +1088,9 @@ mod layout_abi_tests {
                 ty: AirType::Scalar(AirScalar::UInt),
             },
         ]);
-        assert!(m.air_metadata_requires_byte_view(&stride_overlap));
+        // The inner record is 14 bytes aligned to two. Two records end exactly at 28;
+        // rounding the struct alignment to four invented an overlap with the uint.
+        assert!(!m.air_metadata_requires_byte_view(&short_aligned_array));
 
         let adjacent = AirType::Struct(vec![
             AirMember {

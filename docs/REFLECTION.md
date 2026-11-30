@@ -171,6 +171,25 @@ AIR address spaces (on buffer bindings when present):
 
 ## Reading `ShaderReflection`
 
+### Aggregate alignment and metadata shape
+
+Array ABI alignment is its element's alignment, including nested arrays. Raw-address
+arithmetic, memcpy expansion, and metadata overlap checks use that same rule: an array of
+three halves occupies six bytes at alignment two; three such arrays occupy eighteen bytes.
+A struct takes its most-aligned member's alignment. There is no four-byte minimum for
+either aggregate. LLVM's preferred aggregate alignment is not an ABI alignment floor
+([Data Layout](https://llvm.org/docs/LangRef.html#data-layout)). Metal packed-vector metadata
+likewise describes `packed_half3` elements at six-byte stride, unlike ordinary `half3`.
+
+`air.struct_type_info` can describe multiple union alternatives at the same offset while
+the LLVM type carries just one representative. The producer's structural mapper cannot
+attach those alternatives one-to-one to emitted members: it reports `EmittedShapeMismatch`
+for the containing aggregate. That result does not establish a disagreement about a later
+packed array's offset. Natural source layout remains authoritative where no metadata
+mapping was established; overlapping alternatives must not be assigned consecutive offsets.
+
+### Fields
+
 Top-level fields:
 
 | Field | Meaning |

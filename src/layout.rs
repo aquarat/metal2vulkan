@@ -139,7 +139,8 @@ pub(super) fn native_size_align(
 }
 
 /// The "Memcpy" rule: LLVM allocation layout for a `memcpy`, using the source vector ABI alignment
-/// (or LLVM's power-of-two default) and aligning arrays to at least four bytes. Was
+/// (or LLVM's power-of-two default). Arrays inherit their element ABI alignment, as LLVM's
+/// DataLayout::getABITypeAlign specifies; aggregate preferred alignment is not an ABI floor. Was
 /// `LlModule::native_memcpy_type_size_align`.
 pub(super) fn memcpy_size_align(
     ty: &LlType,
@@ -168,10 +169,7 @@ pub(super) fn memcpy_size_align(
         }
         LlType::Array(elem, len) => {
             let (elem_size, elem_align) = memcpy_size_align(&elem, resolve, data_layout)?;
-            Some((
-                round_up_u64(elem_size, elem_align) * len as u64,
-                elem_align.max(4),
-            ))
+            Some((round_up_u64(elem_size, elem_align) * len as u64, elem_align))
         }
         LlType::Struct(fields) => {
             let mut offset = 0u64;
@@ -189,7 +187,7 @@ pub(super) fn memcpy_size_align(
 }
 
 /// The "Raw" rule (emitter): LLVM allocation sizes using the source vector ABI alignment (or LLVM's
-/// power-of-two default), with arrays floored to four-byte alignment. It differs from the optional
+/// power-of-two default), with arrays inheriting element alignment. It differs from the optional
 /// calculators above in two other ways:
 ///   * `resolve` is FALLIBLE — a `Named` type the module can't expand is an error, not a fallthrough.
 ///   * uncovered types (odd-width ints, `Void`) are an `Err`, not `None` — the Raw rule only accepts
@@ -224,7 +222,7 @@ pub(super) fn raw_size_align(
         LlType::Array(elem, len) => {
             let (elem_size, elem_align) = raw_size_align(&elem, resolve, data_layout)?;
             let stride = round_up_u64(elem_size, elem_align);
-            Ok((stride * len as u64, elem_align.max(4)))
+            Ok((stride * len as u64, elem_align))
         }
         LlType::Struct(fields) => {
             let mut off = 0;
@@ -277,7 +275,7 @@ pub(super) fn air_metadata_size_align(
 /// AIR states: a member tuple carries the per-element size beside the array length, and the
 /// corpus bears it out exactly (`i32 8192, i32 2, i32 4096, !"half"` -- 4096 halves at stride two
 /// starting where the previous 4096 ended). Recomputing it inflates a `packed_half3` element from
-/// six bytes to eight, since [`memcpy_size_align`] floors array alignment at four.
+/// six bytes to eight if a packed vector were mistaken for an ordinary vector.
 ///
 /// Overlap is normal here and needs no special case: AIR describes unions by giving two members
 /// the same offset, so the reach is a maximum rather than a sum.
@@ -481,14 +479,30 @@ pub(crate) fn round_up_u32(value: u32, align: u32) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn allocation_arrays_inherit_component_alignment_through_nested_structs() {
+        for (scalar, bytes) in [(LlType::Int(8), 1), (LlType::Half, 2)] {
+            let column = LlType::Array(Box::new(scalar.clone()), 3);
+            let matrix = LlType::Array(Box::new(column.clone()), 3);
+            let record = LlType::Struct(vec![scalar.clone(), matrix.clone(), scalar]);
+            for (ty, expected) in [
+                (column, (3 * bytes, bytes)),
+                (matrix, (9 * bytes, bytes)),
+                (record, (11 * bytes, bytes)),
+            ] {
+                assert_eq!(memcpy_size_align(&ty, &|t| t.clone(), None), Some(expected));
+                assert_eq!(raw_size_align(&ty, &|t| Ok(t.clone()), None), Ok(expected));
+            }
+        }
+    }
+
     /// The two rules `air_metadata_extent` states that `air_metadata_size_align` does not: an array
     /// strides by its element's tight size, and overlapping members reach rather than accumulate.
     #[test]
     fn air_metadata_extent_strides_arrays_tightly_and_takes_the_furthest_reach() {
         use crate::meta::{AirMember, AirScalar};
 
-        // `packed_half3[3]` is 18 bytes. The stride rule that floors array alignment at four --
-        // what `air_metadata_size_align` applies -- would report 24 and put the argument over.
+        // `packed_half3[3]` is 18 bytes, aligned to its half component, not to four bytes.
         let packed = AirType::Array {
             elem: Box::new(AirType::PackedVec {
                 scalar: AirScalar::Half,
@@ -499,7 +513,7 @@ mod tests {
         assert_eq!(air_metadata_extent(&packed), Some(18));
         assert_eq!(
             air_metadata_size_align(&packed, &|ty| ty.clone(), None),
-            Some((24, 4)),
+            Some((18, 2)),
         );
 
         // AIR spells a union by giving two members one offset. The struct reaches as far as its

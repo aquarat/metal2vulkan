@@ -2457,8 +2457,19 @@ entry:
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     let uint_ty = uint32_type_id(&asm);
-    assert!(asm.contains(&format!("OpConstant  {uint_ty}  4")), "{asm}");
-    assert!(!asm.contains(&format!("OpConstant  {uint_ty}  6")), "{asm}");
+    // Byte-array padding now has its true alignment. The source record can remain
+    // intact, so the tail is member six at byte 28 rather than compacted member four.
+    assert!(asm.contains(&format!("OpConstant  {uint_ty}  6")), "{asm}");
+    assert!(
+        asm.lines()
+            .any(|line| line.starts_with("OpMemberDecorate") && line.ends_with(" 6 Offset 28")),
+        "{asm}"
+    );
+    assert!(
+        asm.lines()
+            .any(|line| line.starts_with("OpDecorate") && line.ends_with(" ArrayStride 32")),
+        "{asm}"
+    );
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -11377,7 +11388,9 @@ fn native_uchar3_struct_preserves_authoritative_air_offsets() {
             .sidecar
             .air_struct_offsets
             .values()
-            .any(|offsets| offsets == &[0, 1, 2, 3, 4, 8, 9]),
+            // The explicit tail padding starts at ten; it is no longer inflated
+            // to four-byte alignment and dropped during metadata reconstruction.
+            .any(|offsets| offsets == &[0, 1, 2, 3, 4, 8, 9, 10]),
         "{:?}",
         emitted.sidecar.air_struct_offsets
     );

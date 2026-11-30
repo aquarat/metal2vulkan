@@ -544,7 +544,9 @@ impl LlModule {
             }
             AirType::Struct(members) => {
                 let mut ranges = Vec::with_capacity(members.len());
-                let mut max_align = 4;
+                // The emitted block uses the same member alignment as the AIR allocation
+                // layout. A four-byte floor invents overlap after a struct of halves.
+                let mut max_align = 1;
                 let mut nested_overlap = false;
                 for member in members {
                     let (size, align, overlaps) =
