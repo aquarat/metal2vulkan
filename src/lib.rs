@@ -26,6 +26,7 @@ pub mod env_vars;
 mod fc_air_specialize;
 mod fc_specialize;
 pub(crate) mod float16;
+mod framebuffer_fetch;
 mod layout;
 pub mod linked_functions;
 pub mod meta;
@@ -44,6 +45,7 @@ pub use fc_specialize::{
     specialize_function_constant_bytes, specialize_function_constants,
     specialize_function_constants_zero,
 };
+pub use framebuffer_fetch::multisample_color_inputs;
 pub use passthrough::{
     translate_passthrough, translate_passthrough_specialized, translate_vertex_observer,
 };

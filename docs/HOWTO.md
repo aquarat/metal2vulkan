@@ -123,6 +123,15 @@ The latter two are single storage-image descriptors in the effective set. For an
 | `Sampler`, `StaticSampler` | Sampler |
 | `ColorInput` | Input attachment |
 
+For a multisampled framebuffer-fetch pipeline, derive a fragment variant with
+`metal2vulkan::multisample_color_inputs(&words, &reflection)`. This preserves
+descriptor bindings and input-attachment indices, changes the colour inputs to
+`SubpassData MS=1`, and reads each at `SampleId` with `SampleRateShading` capability.
+Cache this variant separately from the single-sample module. Bind the multisampled
+colour source as the input attachment, enable full sample-rate shading, and enable
+colour rasterization-order attachment access on the device, subpass and pipeline.
+A resolved image or a subpass self-dependency alone cannot satisfy that contract.
+
 `ThreadgroupBuffer`, `EmbeddedArgBufferBuffer`, visible/intersection function tables, and any other
 entry with `descriptor: null` do not consume a Vulkan descriptor. Do not derive binding numbers
 from list positions or Metal indices; synthesized resources are deliberately assigned by the
